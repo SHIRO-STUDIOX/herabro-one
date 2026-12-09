@@ -1,21 +1,22 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Opens Windows Firewall inbound for Hesabro local dev (phone-on-LAN testing).
+  Opens Windows Firewall inbound for Hesabro local dev (phone-on-LAN & MCP testing).
 
 .DESCRIPTION
-  Adds (idempotently) inbound TCP allow rules for the backend + frontend
-  ports. Must run AS ADMINISTRATOR (right-click -> Run as Administrator).
+  Adds (idempotently) inbound TCP allow rules for the backend, frontend, and
+  MCP server ports. Must run AS ADMINISTRATOR (right-click -> Run as Administrator).
   Safe to re-run; existing rules with the same name are removed first.
 
 .USAGE
   Right-click -> Run with PowerShell as Administrator
   Or: powershell -ExecutionPolicy Bypass -File .\allow-lan-firewall.ps1
-  Or custom ports: .\allow-lan-firewall.ps1 -BackendPort 8000 -FrontendPort 8080
+  Or custom ports: .\allow-lan-firewall.ps1 -BackendPort 8000 -FrontendPort 8080 -McpPort 8001
 #>
 param(
   [int]$BackendPort = 8000,
-  [int]$FrontendPort = 8080
+  [int]$FrontendPort = 8080,
+  [int]$McpPort = 8001
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,7 +33,7 @@ if (-not $isAdmin) {
   exit 1
 }
 
-foreach ($port in @($BackendPort, $FrontendPort)) {
+foreach ($port in @($BackendPort, $FrontendPort, $McpPort)) {
   $name = "hesabro-dev-$port"
   # Idempotent: drop old rule(s) with the same name first (ignore errors).
   Remove-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue
@@ -44,4 +45,4 @@ Write-Host ''
 Write-Host '  Current hesabro rules:' -ForegroundColor Cyan
 Get-NetFirewallRule -DisplayName 'hesabro-dev-*' -ErrorAction SilentlyContinue |
   Format-Table DisplayName, Enabled, Direction, Action -AutoSize | Out-String | Write-Host
-Write-Host 'Done. Keep this window; now test on the phone.' -ForegroundColor Green
+Write-Host 'Done. Keep this window; now test on the phone or LAN client.' -ForegroundColor Green
