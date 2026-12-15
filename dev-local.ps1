@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
   Hesabro-one local dev runner — WITHOUT Docker (lightweight QC mode).
-  Runs Django (SQLite + LocMemCache), Vite (HMR), mcp-server, and ai-chat-server side-by-side.
+  Runs Django (SQLite + LocMemCache), Vite (main + standalone AI Chat UI), mcp-server, and ai-chat-server side-by-side.
 
 .DESCRIPTION
   - Does NOT touch docker files, .env, or production settings.
@@ -9,9 +9,10 @@
     over .env file), using a SEPARATE sqlite file: db-local.sqlite3
   - Frontend uses Vite dev + HMR; /api /admin /static /media are proxied
     to Django and /api/ai-chat to ai-chat-server.
+  - Standalone AI Chat UI runs Vite (--mode ai-chat) on port 8083 with the same proxy.
   - Runs mcp-server (FastMCP Streamable HTTP) bridged to Django REST APIs.
   - Runs ai-chat-server (Hono AI Chat Gateway) on port 8002 connected to mcp-server.
-  - Opens new windows (backend + frontend + mcp + ai-chat) so logs stay visible.
+  - Opens new windows (backend + frontend + chat-ui + mcp + ai-chat) so logs stay visible.
 
 .USAGE
   powershell -ExecutionPolicy Bypass -File .\dev-local.ps1
@@ -19,16 +20,19 @@
   powershell -ExecutionPolicy Bypass -File .\dev-local.ps1 -Stop       # stop all
   powershell -ExecutionPolicy Bypass -File .\dev-local.ps1 -NoMcp      # skip mcp-server
   powershell -ExecutionPolicy Bypass -File .\dev-local.ps1 -NoAiChat   # skip ai-chat-server
+  powershell -ExecutionPolicy Bypass -File .\dev-local.ps1 -NoChatUi   # skip standalone AI Chat UI
   Or just double-click dev-local.bat
 
 .PARAMETER BackendPort
 .PARAMETER FrontendPort
+.PARAMETER ChatUiPort
 .PARAMETER McpPort
 .PARAMETER AiChatPort
 .PARAMETER SkipInstall
 .PARAMETER NoMigrate
 .PARAMETER NoMcp
 .PARAMETER NoAiChat
+.PARAMETER NoChatUi
 .PARAMETER ChatGpt
   Starts two Cloudflare Quick Tunnels (backend + mcp-server) and automatically
   injects their HTTPS URLs into Django and mcp-server for ChatGPT testing.
@@ -47,12 +51,14 @@
 param(
   [int]$BackendPort = 8000,
   [int]$FrontendPort = 8080,
+  [int]$ChatUiPort = 8083,
   [int]$McpPort = 8001,
   [int]$AiChatPort = 8002,
   [switch]$SkipInstall,
   [switch]$NoMigrate,
   [switch]$NoMcp,
   [switch]$NoAiChat,
+  [switch]$NoChatUi,
   [switch]$ChatGpt,
   [string]$McpPublicUrl,
   [string]$OAuthBaseUrl,
@@ -153,14 +159,14 @@ if ($Stop) {
   if (Test-Path -LiteralPath $PidFile) {
     try {
       $pids = Get-Content -LiteralPath $PidFile -Raw | ConvertFrom-Json
-      foreach ($id in @($pids.backend, $pids.frontend, $pids.mcp, $pids.aiChat, $pids.tunnelBackend, $pids.tunnelMcp)) {
+      foreach ($id in @($pids.backend, $pids.frontend, $pids.chatUi, $pids.mcp, $pids.aiChat, $pids.tunnelBackend, $pids.tunnelMcp)) {
         if ($id) {
           Stop-ProcessTree -ParentId ([int]$id)
           Write-Host "  killed PID $id"
         }
       }
       if ($pids.ports) {
-        foreach ($p in @($pids.ports.backend, $pids.ports.frontend, $pids.ports.mcp, $pids.ports.aiChat)) {
+        foreach ($p in @($pids.ports.backend, $pids.ports.frontend, $pids.ports.chatUi, $pids.ports.mcp, $pids.ports.aiChat)) {
           if ($p) { $stopPorts += [int]$p }
         }
       }
@@ -172,7 +178,7 @@ if ($Stop) {
   Get-ChildItem -Path $Root -Filter '.dev-local.tunnel-*.log' -ErrorAction SilentlyContinue |
     Remove-Item -Force -ErrorAction SilentlyContinue
   if ($stopPorts.Count -eq 0) {
-    $stopPorts = @($BackendPort, $FrontendPort, $McpPort, $AiChatPort)
+    $stopPorts = @($BackendPort, $FrontendPort, $ChatUiPort, $McpPort, $AiChatPort)
   }
   # Fallback: kill any remaining LISTENING processes on dev ports using fast netstat
   try {
@@ -217,6 +223,13 @@ if ((-not $NoAiChat) -and (-not $HasAiChatDir)) {
   Write-Warning "AI Chat Gateway directory not found at $AiChatDir — skipping ai-chat-server."
 }
 
+$ChatUiEntry = Join-Path $FrontendDir 'src\apps\ai-chat\main.ts'
+$HasChatUi   = Test-Path -LiteralPath $ChatUiEntry
+$RunChatUi   = (-not $NoChatUi) -and $HasChatUi
+if ((-not $NoChatUi) -and (-not $HasChatUi)) {
+  Write-Warning "Standalone AI Chat UI entry not found at $ChatUiEntry — skipping chat-ui."
+}
+
 # ── Local-only env (process scope, .env file untouched) ────
 # NOTE: django-environ gives OS env priority over the .env file,
 # so these override the docker-oriented .env (db/redis hosts).
@@ -251,6 +264,14 @@ if ($RunAiChat) {
   $AiChatPort = Get-AvailablePort $AiChatPort -ExcludePorts @($FrontendPort, $BackendPort, $McpPort)
   if ($AiChatPort -ne $origAiChatPort) {
     Write-Warning "AI Chat Gateway port $origAiChatPort is unavailable (EACCES/in-use). Auto-switched to port $AiChatPort."
+  }
+}
+
+if ($RunChatUi) {
+  $origChatUiPort = $ChatUiPort
+  $ChatUiPort = Get-AvailablePort $ChatUiPort -ExcludePorts @($FrontendPort, $BackendPort, $McpPort, $AiChatPort)
+  if ($ChatUiPort -ne $origChatUiPort) {
+    Write-Warning "Standalone AI Chat UI port $origChatUiPort is unavailable (EACCES/in-use). Auto-switched to port $ChatUiPort."
   }
 }
 
@@ -375,7 +396,16 @@ $corsOrigins = @(
   "http://127.0.0.1:$FrontendPort",
   "http://localhost:$FrontendPort"
 )
-if ($Lan) { $corsOrigins += "http://${LanIp}:$FrontendPort" }
+if ($RunChatUi) {
+  $corsOrigins += @(
+    "http://127.0.0.1:$ChatUiPort",
+    "http://localhost:$ChatUiPort"
+  )
+}
+if ($Lan) {
+  $corsOrigins += "http://${LanIp}:$FrontendPort"
+  if ($RunChatUi) { $corsOrigins += "http://${LanIp}:$ChatUiPort" }
+}
 
 $csrfOrigins = @(
   "http://127.0.0.1:$FrontendPort",
@@ -383,11 +413,18 @@ $csrfOrigins = @(
   "http://127.0.0.1:$BackendPort",
   "http://localhost:$BackendPort"
 )
+if ($RunChatUi) {
+  $csrfOrigins += @(
+    "http://127.0.0.1:$ChatUiPort",
+    "http://localhost:$ChatUiPort"
+  )
+}
 if ($Lan) {
   $csrfOrigins += @(
     "http://${LanIp}:$FrontendPort",
     "http://${LanIp}:$BackendPort"
   )
+  if ($RunChatUi) { $csrfOrigins += "http://${LanIp}:$ChatUiPort" }
 }
 
 foreach ($tunnelUrl in @($McpPublicUrl, $OAuthBaseUrl)) {
@@ -584,6 +621,7 @@ if ($RunAiChat) {
 # the Vite binary directly with node — `npm run dev -- --host/--port` does
 # NOT forward --flags to vite when called from PowerShell (verified).
 $launchSummary = @('backend', 'frontend')
+if ($RunChatUi) { $launchSummary += 'chat-ui' }
 if ($RunMcp)    { $launchSummary += 'mcp-server' }
 if ($RunAiChat) { $launchSummary += 'ai-chat-server' }
 Write-Step ("Starting " + ($launchSummary -join ' + ') + " (new windows)")
@@ -599,6 +637,7 @@ if (-not (Test-Path -LiteralPath $viteBin)) { throw "Vite binary not found: $vit
 
 $backendLauncher  = Join-Path $Root '.dev-local.backend.ps1'
 $frontendLauncher = Join-Path $Root '.dev-local.frontend.ps1'
+$chatUiLauncher   = Join-Path $Root '.dev-local.chatui.ps1'
 $mcpLauncher      = Join-Path $Root '.dev-local.mcp.ps1'
 $aiChatLauncher   = Join-Path $Root '.dev-local.aichat.ps1'
 
@@ -647,6 +686,18 @@ New-Launcher $frontendLauncher @(
   "& $(Quote-PS $nodeExe) $(Quote-PS $viteBin) --config $(Quote-PS (Join-Path $FrontendDir 'vite.dev-local.config.ts')) --host $BindHost --port $FrontendPort"
 )
 
+if ($RunChatUi) {
+  $effectiveMainAppUrl = if ($Lan) { "http://${LanIp}:$FrontendPort" } else { "http://127.0.0.1:$FrontendPort" }
+  New-Launcher $chatUiLauncher @(
+    '# Auto-generated by dev-local.ps1 — do not edit.'
+    "`$env:BACKEND_URL = $(Quote-PS $env:BACKEND_URL)"
+    "`$env:AI_CHAT_GATEWAY_URL = $(Quote-PS $env:AI_CHAT_GATEWAY_URL)"
+    "`$env:VITE_MAIN_APP_URL = $(Quote-PS $effectiveMainAppUrl)"
+    "Set-Location -LiteralPath $(Quote-PS $FrontendDir)"
+    "& $(Quote-PS $nodeExe) $(Quote-PS $viteBin) --config $(Quote-PS (Join-Path $FrontendDir 'vite.dev-local.config.ts')) --mode ai-chat --host $BindHost --port $ChatUiPort"
+  )
+}
+
 if ($RunMcp) {
   $mcpSrcDir = Join-Path $McpDir 'src'
   New-Launcher $mcpLauncher @(
@@ -670,6 +721,7 @@ if ($RunAiChat) {
   New-Launcher $aiChatLauncher @(
     '# Auto-generated by dev-local.ps1 — do not edit.'
     "`$env:CHAT_GATEWAY_PORT = $(Quote-PS "$AiChatPort")"
+    "`$env:BACKEND_URL = $(Quote-PS "http://127.0.0.1:$BackendPort")"
     "`$env:MCP_SERVER_URL = $(Quote-PS "http://127.0.0.1:$McpPort/mcp")"
     "`$env:MCP_PLUGIN_DIR = $(Quote-PS $mcpPluginDir)"
     "Set-Location -LiteralPath $(Quote-PS $AiChatDir)"
@@ -687,6 +739,11 @@ $pidRecord = @{
     backend  = $BackendPort
     frontend = $FrontendPort
   }
+}
+if ($RunChatUi) {
+  $chatUiProc = Start-Process powershell -ArgumentList "-NoExit -ExecutionPolicy Bypass -File `"$chatUiLauncher`"" -PassThru -WindowStyle Normal
+  $pidRecord['chatUi'] = $chatUiProc.Id
+  $pidRecord['ports']['chatUi'] = $ChatUiPort
 }
 if ($RunMcp) {
   $mcpProc = Start-Process powershell -ArgumentList "-NoExit -ExecutionPolicy Bypass -File `"$mcpLauncher`"" -PassThru -WindowStyle Normal
@@ -708,6 +765,9 @@ if ($tunnelMcpProc) {
 $pidRecord | ConvertTo-Json | Set-Content -LiteralPath $PidFile -Encoding utf8
 Write-Host "  backend window PID : $($backendProc.Id)"
 Write-Host "  frontend window PID: $($frontendProc.Id)"
+if ($RunChatUi) {
+  Write-Host "  chatUi window PID  : $($chatUiProc.Id)"
+}
 if ($RunMcp) {
   Write-Host "  mcp window PID     : $($mcpProc.Id)"
 }
@@ -824,6 +884,9 @@ if ($ChatGpt) {
 Write-Host ''
 Write-Host '══════════════════════════════════════════════' -ForegroundColor Green
 Write-Host "  Frontend (HMR) : http://127.0.0.1:$FrontendPort" -ForegroundColor Green
+if ($RunChatUi) {
+  Write-Host "  AI Chat UI     : http://127.0.0.1:$ChatUiPort" -ForegroundColor Green
+}
 Write-Host "  Backend API    : http://127.0.0.1:$BackendPort/api/" -ForegroundColor Green
 Write-Host "  Django admin   : http://127.0.0.1:$BackendPort/admin/" -ForegroundColor Green
 Write-Host "  OAuth Metadata : http://127.0.0.1:$BackendPort/.well-known/oauth-authorization-server" -ForegroundColor Green
@@ -851,6 +914,9 @@ if ($ChatGpt) {
 }
 if ($Lan) {
   Write-Host "  Phone frontend : http://${LanIp}:$FrontendPort" -ForegroundColor Yellow
+  if ($RunChatUi) {
+    Write-Host "  Phone chat UI  : http://${LanIp}:$ChatUiPort" -ForegroundColor Yellow
+  }
   Write-Host "  Phone backend  : http://${LanIp}:$BackendPort/api/ (direct, optional)" -ForegroundColor Yellow
   if ($RunMcp) {
     Write-Host "  LAN MCP URL    : http://${LanIp}:$McpPort/mcp" -ForegroundColor Yellow
@@ -860,6 +926,9 @@ if ($Lan) {
   Write-Host "    .\allow-lan-firewall.ps1 -BackendPort $BackendPort -FrontendPort $FrontendPort -McpPort $McpPort" -ForegroundColor Yellow
   Write-Host '  Or add Windows Firewall inbound rules manually:' -ForegroundColor Yellow
   Write-Host "    netsh advfirewall firewall add rule name=`"hesabro-dev-$FrontendPort`" dir=in action=allow protocol=TCP localport=$FrontendPort" -ForegroundColor Yellow
+  if ($RunChatUi) {
+    Write-Host "    netsh advfirewall firewall add rule name=`"hesabro-dev-$ChatUiPort`" dir=in action=allow protocol=TCP localport=$ChatUiPort" -ForegroundColor Yellow
+  }
   Write-Host "    netsh advfirewall firewall add rule name=`"hesabro-dev-$BackendPort`" dir=in action=allow protocol=TCP localport=$BackendPort" -ForegroundColor Yellow
   if ($RunMcp) {
     Write-Host "    netsh advfirewall firewall add rule name=`"hesabro-dev-$McpPort`" dir=in action=allow protocol=TCP localport=$McpPort" -ForegroundColor Yellow
