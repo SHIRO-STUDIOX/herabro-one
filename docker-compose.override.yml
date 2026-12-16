@@ -25,6 +25,9 @@ services:
     volumes:
       - ./hesabro-one-frontend-vue:/app
       - /app/node_modules
+    environment:
+      BACKEND_URL: http://backend:8000
+      AI_CHAT_GATEWAY_URL: http://ai-chat-gateway:8002
     command: ["npm", "run", "dev", "--", "--host", "0.0.0.0"]
     ports:
       - "${FRONTEND_PORT:-8085-8099}:8080"

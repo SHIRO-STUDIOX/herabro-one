@@ -60,6 +60,40 @@ services:
       redis:
         condition: service_healthy
 
+  # ── MCP Server ──
+  mcp-server:
+    build:
+      context: ./hesabro-one-backend-django/mcp-server
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: ./hesabro-one-backend-django/.env
+    environment:
+      DJANGO_API_BASE_URL: http://backend:8000
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: 8001
+    depends_on:
+      - backend
+
+  # ── Sky AI Chat Gateway ──
+  ai-chat-gateway:
+    build:
+      context: ./hesabro-one-backend-django/mcp-server
+      dockerfile: ai-chat-gateway/Dockerfile
+    restart: unless-stopped
+    env_file: ./hesabro-one-backend-django/.env
+    environment:
+      CHAT_GATEWAY_HOST: 0.0.0.0
+      CHAT_GATEWAY_PORT: 8002
+      BACKEND_URL: http://backend:8000
+      MCP_SERVER_URL: http://mcp-server:8001/mcp
+      MCP_PLUGIN_DIR: /app/plugin
+      AI_CHAT_DB_PATH: /app/data/ai-chat.sqlite
+    volumes:
+      - ai_chat_data:/app/data
+    depends_on:
+      - backend
+      - mcp-server
+
   # ── Vue Frontend ──
   frontend:
     build:
@@ -81,6 +115,8 @@ services:
     depends_on:
       - backend
       - frontend
+      - mcp-server
+      - ai-chat-gateway
 
 volumes:
   postgres_data:
@@ -88,3 +124,4 @@ volumes:
   static_files:
   media_files:
   pgadmin_data:
+  ai_chat_data:
